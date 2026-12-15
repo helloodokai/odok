@@ -28,8 +28,7 @@ pub fn auth_headers() -> List[str]
     return list_of([f"Authorization: Bearer {key}", "Content-Type: application/json"]);
 }
 
-// The failure half of every answer: why the gateway said no. The gateway's
-// own message wins when it sent one; the status is always there.
+// The failure half of every answer: why the gateway said no.
 fn why_failed(r: HttpResponse) -> Answer
   example why_failed(HttpResponse { status: 429, ok: false, body: "", headers: "", error: "slow down", ms: 1 }).error == "429 slow down"
   example why_failed(HttpResponse { status: 401, ok: false, body: "{\"error\":\"bad or missing gateway key\"}", headers: "", error: "", ms: 1 }).error == "401 bad or missing gateway key"
@@ -116,66 +115,56 @@ fn parse_agents(r: HttpResponse) -> Answer
     return Answer { reply: out, error: "" };
 }
 
-// Ask an agent a question. The gateway holds the list of agents it allows;
-// ODOKAI_AGENT picks one, or the gateway's default answers.
+// Asks an Odokai agent a question and returns its reply, unchanged.
 pub fn ask(question: str, agent: str) -> Answer
-  uses Env, Secret, Net("app.odok.ai")
-  requires question.len > 0
+  uses Env, Net("app.odok.ai"), Secret timeout 120
+  requires question.trim().len > 0
   ensures result.reply.len > 0 or result.error.len > 0
 {
-    var payload = f"{{\"question\":\"{json_quote(question)}\"";
-    if agent.len > 0 {
-        payload += f",\"agent\":\"{json_quote(agent)}\"";
-    }
-    payload += "}";
-    let r = http_post(api("/ask"), payload, auth_headers());
+    let body = f"{{\"question\": {json_quote(question)}, \"agent\": {json_quote(agent)}}}";
+    let r = http_request("POST", api("/ask"), auth_headers(), body);
     return parse_answer(r);
 }
 
-// Read one file from the workspace: its text, or why not.
+// Reads one file from the Odokai workspace and returns its text.
 pub fn read_workspace_file(path: str) -> Answer
-  uses Env, Secret, Net("app.odok.ai")
+  uses Env, Net("app.odok.ai"), Secret
   requires path.len > 0
   ensures result.reply.len > 0 or result.error.len > 0
 {
-    let payload = f"{{\"path\":\"{json_quote(path)}\"}}";
-    let r = http_post(api("/file"), payload, auth_headers());
+    let body = f"{{\"path\": {json_quote(path)}}}";
+    let r = http_request("POST", api("/file"), auth_headers(), body);
     return parse_file(r);
 }
 
-// Search the knowledge base: passages, or why not.
+// Searches the Odokai knowledge base and returns the best passages.
 pub fn search(query: str) -> Answer
-  uses Env, Secret, Net("app.odok.ai")
-  requires query.len > 0
+  uses Env, Net("app.odok.ai"), Secret
+  requires query.trim().len > 0
   ensures result.reply.len > 0 or result.error.len > 0
 {
-    let payload = f"{{\"query\":\"{json_quote(query)}\"}}";
-    let r = http_post(api("/search"), payload, auth_headers());
+    let body = f"{{\"query\": {json_quote(query)}}}";
+    let r = http_request("POST", api("/search"), auth_headers(), body);
     return parse_search(r);
 }
 
-// The agents the gateway can put a question to: one name per line.
+// Lists the agents the gateway can reach, one name per line.
 pub fn agents() -> Answer
-  uses Env, Secret, Net("app.odok.ai")
+  uses Env, Net("app.odok.ai"), Secret
   ensures result.reply.len > 0 or result.error.len > 0
 {
-    let r = http_get(api("/agents"), auth_headers());
+    let r = http_request("GET", api("/agents"), auth_headers(), "");
     return parse_agents(r);
 }
 
-// Is the gateway up? No key needed.
+// Checks the gateway is up. Sends no key.
 pub fn status() -> Answer
   uses Env, Net("app.odok.ai")
   ensures result.reply.len > 0 or result.error.len > 0
 {
-    let r = http_get(api("/health"), []);
+    let r = http_request("GET", api("/health"), list(str), "");
     if not r.ok {
         return why_failed(r);
     }
-    let service = json_str(r.body, "service", "?");
-    let count = json_i64(r.body, "agents", -1);
-    if service != "odok-gateway" {
-        return Answer { reply: "", error: f"{r.status} not the odok gateway" };
-    }
-    return Answer { reply: f"gateway is up, {count} agents allowed", error: "" };
+    return Answer { reply: "gateway is up", error: "" };
 }

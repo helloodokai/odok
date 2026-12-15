@@ -48,8 +48,12 @@ export const { handler } = defineHandler({
 		if (denied) return denied;
 		if (!body.question || !body.question.trim())
 			return badRequest("question is required");
-		const agent = body.agent ?? DEFAULT_AGENT;
-		if (!ALLOWED_AGENTS.includes(agent))
+		const wanted = (body.agent ?? "").trim();
+		const known = await ctx.agents.list();
+		const agent = wanted
+			? (known.find((a) => a.id === wanted || a.name === wanted)?.id ?? null)
+			: DEFAULT_AGENT;
+		if (!agent || !ALLOWED_AGENTS.includes(agent))
 			return badRequest(
 				`unknown agent — run \`odok agents\` for the ones this gateway allows`,
 			);
