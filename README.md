@@ -60,25 +60,41 @@ it talks to.
   allow (each agent's id is in its settings).
 - In the app's environment settings, answer `ODOKAI_GATEWAY_KEY` with a
   long random string.
-- Publish the app and note its path, e.g. `/apps/you/odok-gateway`.
+- Publish the app (a slug like `odok-gateway` reads well). Its public path
+  looks like `/apps/<you>/odok-gateway` — the installer asks for it next.
 
 The key's holder can ask your agents, read your workspace files and search
 your knowledge base — exactly what the review card says, and nothing more —
 so keep it to yourself.
 
-**2. The CLI (15 seconds).**
+**2. The CLI — one command, two answers:**
 
 ```
-sh install.sh
-export ODOKAI_APP="/apps/you/odok-gateway"
-export ODOKAI_KEY="the same long random string"
-./odok status
-./odok ask "what is on my plate today?"
+curl -fsSL https://raw.githubusercontent.com/helloodokai/odok/main/install.sh | sh
 ```
 
-`install.sh` builds the CLI, installing [Vow](https://github.com/helloodokai/vow)
-first if you don't have it. To do it by hand: install Vow, then
-`vowc build main.vow -o odok --release`.
+It builds the CLI (installing Vow first if you don't have it), asks for
+your gateway key and your gateway app's path, saves both to
+`~/.config/odok/env` — readable only by you, loaded in new terminals — and
+checks the gateway. Then:
+
+```
+odok status
+odok ask "what is on my plate today?"
+```
+
+If the terminal was already open: `source ~/.config/odok/env` once.
+
+For scripts and dotfiles, preset both and it asks nothing:
+
+```
+curl -fsSL https://raw.githubusercontent.com/helloodokai/odok/main/install.sh \
+  | ODOKAI_KEY=... ODOKAI_APP=... sh
+```
+
+By hand instead: install [Vow](https://github.com/helloodokai/vow), clone
+this repo, `vowc build main.vow -o odok --release`, and export
+`ODOKAI_KEY` and `ODOKAI_APP` yourself.
 
 `ODOKAI_AGENT` names the agent `odok ask` uses; run `odok agents` to see the
 ones your gateway allows.
