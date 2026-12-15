@@ -1,0 +1,1 @@
+[The full Vow AGENTS.md guide, spliced from the two workspace reads at line 720 — see verification step]

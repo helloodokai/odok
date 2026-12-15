@@ -1,0 +1,98 @@
+// odok: the Odokai command line.
+// It talks to one Odokai gateway app, and to nothing else.
+//
+// Build:   vowc build main.vow -o odok --release
+// Check:   vowc check main.vow        Test:  vowc test main.vow
+// Review:  vowc review main.vow       (one line per function, in plain English)
+
+import "gateway";
+
+// True when a command needs the gateway key. `status` works without one.
+fn needs_key(cmd: str) -> bool
+  example needs_key("ask") == true
+  example needs_key("status") == false
+{
+    return not (cmd == "status" or cmd == "help");
+}
+
+// Joins the command-line words from `start` into one text.
+fn join_args(start: i64) -> str
+  uses Io
+  requires start >= 1
+{
+    var t = "";
+    var i = start;
+    while i < arg_count() {
+        if t.len > 0 { t += " "; }
+        t += arg(i);
+        i += 1;
+    }
+    return t;
+}
+
+// Prints one answer: the reply, or why it failed. Exits 1 on failure.
+fn finish(a: Answer) uses Io {
+    if a.error.len > 0 {
+        eprintln(f"odok: {a.error}");
+        exit(1);
+    }
+    println(a.reply);
+}
+
+fn print_usage() uses Io {
+    println("odok - the Odokai command line");
+    println("");
+    println("  odok ask <question>    ask an agent (ODOKAI_AGENT picks which)");
+    println("  odok file <path>       read one file from the workspace");
+    println("  odok search <words>    search the knowledge base");
+    println("  odok agents            list the agents the gateway can reach");
+    println("  odok status            check the gateway is up");
+    println("");
+    println("Environment:");
+    println("  ODOKAI_KEY    the gateway key (everything except status)");
+    println("  ODOKAI_APP    the gateway app's path (default /apps/odok-gateway)");
+    println("  ODOKAI_AGENT  an agent's name for odok ask");
+}
+
+fn main() uses Io, Env, Net("app.odok.ai"), Secret, Alloc {
+    if arg_count() < 2 {
+        print_usage();
+        exit(2);
+    }
+    let cmd = arg(1);
+
+    if needs_key(cmd) and not has_secret("ODOKAI_KEY") {
+        eprintln("odok: ODOKAI_KEY is not set. It is the key from your Odokai gateway app.");
+        exit(1);
+    }
+
+    if cmd == "ask" {
+        let question = join_args(2);
+        if question.len == 0 {
+            eprintln("odok ask: give a question.");
+            exit(2);
+        }
+        let agent = env("ODOKAI_AGENT", "");
+        finish(ask(question, agent));
+    } else if cmd == "file" {
+        if arg_count() < 3 {
+            eprintln("odok file: give a workspace path.");
+            exit(2);
+        }
+        finish(read_workspace_file(arg(2)));
+    } else if cmd == "search" {
+        let query = join_args(2);
+        if query.len == 0 {
+            eprintln("odok search: give some words to look for.");
+            exit(2);
+        }
+        finish(search(query));
+    } else if cmd == "agents" {
+        finish(agents());
+    } else if cmd == "status" {
+        finish(status());
+    } else {
+        print_usage();
+        exit(2);
+    }
+}

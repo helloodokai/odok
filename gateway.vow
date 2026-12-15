@@ -1,0 +1,100 @@
+// gateway.vow - every call the CLI makes to Odokai.
+//
+// The host is pinned in every header: app.odok.ai. The key is a secret that
+// only ever goes to that host. Nothing here reads files, runs programs or
+// touches a database.
+
+// One answer from the gateway: the agent's reply, or why it failed.
+pub struct Answer {
+    reply: str,
+    error: str,
+}
+
+// The gateway's URL: host pinned in every header, app path from ODOKAI_APP.
+pub fn api(path: str) -> str
+  uses Env
+  ensures result.starts_with("https://app.odok.ai")
+{
+    let app = env("ODOKAI_APP", "/apps/odok-gateway");
+    return f"https://app.odok.ai{app}/api{path}";
+}
+
+// The headers every authorised request carries. The key is a stand-in here:
+// it only becomes the real value when a request sends it to app.odok.ai.
+pub fn auth_headers() -> List[str]
+  uses Secret
+{
+    let key = secret("ODOKAI_KEY", "app.odok.ai");
+    return list_of([f"Authorization: Bearer {key}", "Content-Type: application/json"]);
+}
+
+// Turns one gateway response into an Answer: the reply, or why it failed.
+fn parse_answer(r: HttpResponse) -> Answer
+  ensures result.reply.len > 0 or result.error.len > 0
+  example parse_answer(HttpResponse { status: 200, ok: true, body: "{\"reply\":\"hi\"}", headers: "", error: "", ms: 1 }).reply == "hi"
+  example parse_answer(HttpResponse { status: 429, ok: false, body: "", headers: "", error: "slow down", ms: 1 }).error == "429 slow down"
+{
+    if not r.ok {
+        return Answer { reply: "", error: f"{r.status} {r.error}" };
+    }
+    let reply = json_str(r.body, "reply", "");
+    if reply.len == 0 {
+        let why = json_str(r.body, "error", "no reply in the response");
+        return Answer { reply: "", error: why };
+    }
+    return Answer { reply: reply, error: "" };
+}
+
+// Asks an Odokai agent a question and returns its reply, unchanged.
+pub fn ask(question: str, agent: str) -> Answer
+  uses Env, Net("app.odok.ai"), Secret timeout 120
+  requires question.trim().len > 0
+  ensures result.reply.len > 0 or result.error.len > 0
+{
+    let body = f"{{\"question\": {json_quote(question)}, \"agent\": {json_quote(agent)}}}";
+    let r = http_request("POST", api("/ask"), auth_headers(), body);
+    return parse_answer(r);
+}
+
+// Reads one file from the Odokai workspace and returns its text.
+pub fn read_workspace_file(path: str) -> Answer
+  uses Env, Net("app.odok.ai"), Secret
+  requires path.len > 0
+  ensures result.reply.len > 0 or result.error.len > 0
+{
+    let body = f"{{\"path\": {json_quote(path)}}}";
+    let r = http_request("POST", api("/file"), auth_headers(), body);
+    return parse_answer(r);
+}
+
+// Searches the Odokai knowledge base and returns the best passages.
+pub fn search(query: str) -> Answer
+  uses Env, Net("app.odok.ai"), Secret
+  requires query.trim().len > 0
+  ensures result.reply.len > 0 or result.error.len > 0
+{
+    let body = f"{{\"query\": {json_quote(query)}}}";
+    let r = http_request("POST", api("/search"), auth_headers(), body);
+    return parse_answer(r);
+}
+
+// Lists the agents the gateway can reach, one name per line.
+pub fn agents() -> Answer
+  uses Env, Net("app.odok.ai"), Secret
+  ensures result.reply.len > 0 or result.error.len > 0
+{
+    let r = http_request("GET", api("/agents"), auth_headers(), "");
+    return parse_answer(r);
+}
+
+// Checks the gateway is up. Sends no key.
+pub fn status() -> Answer
+  uses Env, Net("app.odok.ai")
+  ensures result.reply.len > 0 or result.error.len > 0
+{
+    let r = http_request("GET", api("/health"), list(str), "");
+    if not r.ok {
+        return Answer { reply: "", error: f"{r.status} {r.error}" };
+    }
+    return Answer { reply: "gateway is up", error: "" };
+}

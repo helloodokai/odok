@@ -1,0 +1,8 @@
+// vow.policy - what the whole odok program may ever do.
+// A person writes this; the compiler holds every function's `uses` inside it,
+// and the built binary sandboxes itself to these lines.
+
+allow Io;                    // print answers, read command-line words
+allow Env;                   // ODOKAI_APP, ODOKAI_AGENT
+allow Secret;                // ODOKAI_KEY, sent to app.odok.ai only
+allow Net("app.odok.ai");    // the Odokai gateway, and nothing else
