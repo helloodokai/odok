@@ -1,0 +1,19 @@
+{
+	"uses": {
+		"agents": [
+			"your-default-agent-id",
+			"another-agent-id"
+		],
+		"apps": [],
+		"dataSources": [],
+		"integrations": [],
+		"classifiers": [],
+		"hosts": []
+	},
+	"env": {
+		"ODOKAI_GATEWAY_KEY": {
+			"purpose": "The key the odok CLI sends to prove it may use this gateway",
+			"secret": true
+		}
+	}
+}

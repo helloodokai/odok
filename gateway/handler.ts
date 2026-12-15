@@ -1,79 +1,98 @@
-// gateway/handler.ts - the Odokai app the odok CLI talks to.
-//
-// In Odokai: create an app, paste this in as its handler, set
-// ODOKAI_GATEWAY_KEY in the app's environment to a long random string,
-// publish the app, and point the CLI at it:
-//   export ODOKAI_APP="/apps/<you>/odok-gateway"
-//   export ODOKAI_KEY="<the same string>"
-//
-// Anyone holding the key can ask your agents, read your workspace files and
-// search your knowledge base - exactly what the CLI's review card says - so
-// keep it to yourself.
+import {
+	badRequest,
+	defineHandler,
+	errorResult,
+	json,
+	notFound,
+	unauthorized,
+} from "@odokai/shared/app-runtime";
 
-import { defineHandler } from "@agents/shared/app-handler-sdk";
+// The agents this gateway may put a question to. The same ids as
+// contract.json uses.agents — the contract is the allowlist; this keeps the
+// error messages friendly and /api/agents honest about what works.
+// Replace these with the ids of the agents you want to allow (each agent's
+// id is in its settings in Odokai).
+const ALLOWED_AGENTS = [
+	"your-default-agent-id", // the one `odok ask` uses when ODOKAI_AGENT is unset
+	"another-agent-id",
+];
+const DEFAULT_AGENT = ALLOWED_AGENTS[0];
 
-export const handler = defineHandler(async (ctx) => {
-  const { method, path, body, headers } = ctx.request;
+/** The bearer token from the Authorization header, or null. */
+function bearer(ctx: { request: { headers: Record<string, string> } }): string | null {
+	const auth = ctx.request.headers["authorization"] ?? "";
+	return auth.startsWith("Bearer ") ? auth.slice("Bearer ".length) : null;
+}
 
-  // The one route without a key.
-  if (method === "GET" && path === "/api/health") {
-    return { json: { ok: true } };
-  }
+/** null when the caller may pass, or the error result to return. */
+function checkKey(ctx: { request: { headers: Record<string, string> }; env: Record<string, string> }) {
+	const expected = ctx.env?.ODOKAI_GATEWAY_KEY;
+	if (!expected)
+		return errorResult(
+			"the gateway key is not set — answer ODOKAI_GATEWAY_KEY in Studio › Environment",
+			503,
+		);
+	if (bearer(ctx) !== expected) return unauthorized("bad or missing gateway key");
+	return null;
+}
 
-  // Every other route needs the key.
-  const expected = ctx.env.ODOKAI_GATEWAY_KEY;
-  const given = (headers["authorization"] || "").replace(/^Bearer\s+/i, "");
-  if (!expected || given !== expected) {
-    return { error: "unauthorized", status: 401 };
-  }
+export const { handler } = defineHandler({
+	"GET /api/health": async () =>
+		json({ ok: true, service: "odok-gateway", agents: ALLOWED_AGENTS.length }),
 
-  // POST /api/ask { question, agent? } -> { reply }
-  if (method === "POST" && path === "/api/ask") {
-    const question = body?.question;
-    if (!question) return { error: "question required", status: 400 };
-    const agents = await ctx.agents.list();
-    if (agents.length === 0) return { error: "no agents available", status: 500 };
-    let agentId = agents[0].id;
-    if (body.agent) {
-      const hit = agents.find((a) => a.name === body.agent || a.id === body.agent);
-      if (!hit) return { error: `no agent called ${body.agent}`, status: 404 };
-      agentId = hit.id;
-    }
-    const result = await ctx.agents.invoke(agentId, question);
-    if (result.error) return { error: result.error, status: 500 };
-    return { json: { reply: result.response } };
-  }
+	"POST /api/ask": async (
+		ctx,
+		{ body }: { body: { question?: string; agent?: string } },
+	) => {
+		const denied = checkKey(ctx);
+		if (denied) return denied;
+		if (!body.question || !body.question.trim())
+			return badRequest("question is required");
+		const agent = body.agent ?? DEFAULT_AGENT;
+		if (!ALLOWED_AGENTS.includes(agent))
+			return badRequest(
+				`unknown agent — run \`odok agents\` for the ones this gateway allows`,
+			);
+		const result = await ctx.agents.invoke(agent, body.question);
+		if (result.error) return errorResult(result.error, 502);
+		return json({ reply: result.response });
+	},
 
-  // POST /api/file { path } -> { reply: the file's text }
-  if (method === "POST" && path === "/api/file") {
-    const p = body?.path;
-    if (!p || typeof p !== "string") return { error: "path required", status: 400 };
-    if (p.includes("..")) return { error: "no parent paths", status: 400 };
-    try {
-      const content = await ctx.files.read(p);
-      return { json: { reply: content } };
-    } catch {
-      return { error: "cannot read that file", status: 404 };
-    }
-  }
+	"POST /api/file": async (ctx, { body }: { body: { path?: string } }) => {
+		const denied = checkKey(ctx);
+		if (denied) return denied;
+		if (!body.path) return badRequest("path is required");
+		if (body.path.startsWith("/") || body.path.includes(".."))
+			return badRequest("path must be workspace-relative, like reports/q4.md");
+		if (!(await ctx.files.exists(body.path))) return notFound("no such file");
+		const content = await ctx.files.read(body.path, { noCache: true });
+		return json({ path: body.path, content });
+	},
 
-  // POST /api/search { query } -> { reply: the best passages }
-  if (method === "POST" && path === "/api/search") {
-    const q = body?.query;
-    if (!q) return { error: "query required", status: 400 };
-    const result = await ctx.knowledge.search(q, { topK: 5 });
-    if (result.found === 0) return { json: { reply: "nothing found" } };
-    const reply = result.results
-      .map((r) => `${r.rank}. ${r.source}: ${r.content}`)
-      .join("\n\n");
-    return { json: { reply } };
-  }
+	"POST /api/search": async (ctx, { body }: { body: { query?: string } }) => {
+		const denied = checkKey(ctx);
+		if (denied) return denied;
+		if (!body.query || !body.query.trim()) return badRequest("query is required");
+		const { found, results } = await ctx.knowledge.search(body.query, { topK: 5 });
+		return json({
+			found,
+			results: results.map((r) => ({
+				rank: r.rank,
+				content: r.content,
+				source: r.source ?? r.workspacePath ?? null,
+			})),
+		});
+	},
 
-  // GET /api/agents -> { reply: one name per line }
-  if (method === "GET" && path === "/api/agents") {
-    const agents = await ctx.agents.list();
-    return { json: { reply: agents.map((a) => a.name).join("\n") } };
-  }
-
-  return { error: "not found", status: 404 };
+	"GET /api/agents": async (ctx) => {
+		const denied = checkKey(ctx);
+		if (denied) return denied;
+		const agents = await ctx.agents.list();
+		return json({
+			agents: agents
+				.filter((a) => ALLOWED_AGENTS.includes(a.id))
+				.map((a) => ({ id: a.id, name: a.name })),
+			default: DEFAULT_AGENT,
+		});
+	},
 });

@@ -10,10 +10,16 @@ The whole program is one review card:
 $ vowc review main.vow
 needs_key(cmd) -> bool | pure | 2 examples
 join_args(start) -> str | terminal input and output | 1 requires
+finish(a) | terminal input and output
+print_usage() | terminal input and output
 main() | reads environment variables; terminal input and output; network only to app.odok.ai; secret ODOKAI_KEY only to app.odok.ai
 api(path) -> str | reads environment variables | 1 ensures
 auth_headers() -> List[str] | secret ODOKAI_KEY only to app.odok.ai
+why_failed(r) -> Answer | allocates; otherwise pure | 2 examples
 parse_answer(r) -> Answer | allocates; otherwise pure | 1 ensures, 2 examples
+parse_file(r) -> Answer | allocates; otherwise pure | 1 ensures, 1 example
+parse_search(r) -> Answer | allocates; otherwise pure | 1 ensures, 1 example
+parse_agents(r) -> Answer | allocates; otherwise pure | 1 ensures, 1 example
 ask(question, agent) -> Answer | reads environment variables; network only to app.odok.ai; secret ODOKAI_KEY only to app.odok.ai; gives up after 120s | 1 requires, 1 ensures
 read_workspace_file(path) -> Answer | reads environment variables; network only to app.odok.ai; secret ODOKAI_KEY only to app.odok.ai | 1 requires, 1 ensures
 search(query) -> Answer | reads environment variables; network only to app.odok.ai; secret ODOKAI_KEY only to app.odok.ai | 1 requires, 1 ensures
@@ -24,6 +30,12 @@ status() -> Answer | reads environment variables; network only to app.odok.ai | 
 You read the headers. The agent wrote the bodies. The compiler holds every
 body to its header, and `vow.policy` caps the whole program: the built
 binary can only talk to `app.odok.ai`, and the key only ever goes there.
+That is not a convention — try to point the code anywhere else and the
+binary stops itself:
+
+```
+panic: URL not permitted by this function's uses Net(...) allow-list
+```
 
 ## Commands
 
@@ -40,27 +52,36 @@ odok status             check the gateway is up
 You need two things: the CLI, and a small gateway app in your Odokai that
 it talks to.
 
-**1. The gateway app.** In Odokai, create an app and paste in
-[`gateway/handler.ts`](gateway/handler.ts) as its handler. In the app's
-environment, set `ODOKAI_GATEWAY_KEY` to a long random string. Publish the
-app and note its path, e.g. `/apps/you/odok-gateway`.
+**1. The gateway app (one-time, ~2 minutes).** In Odokai:
+
+- Create an app. Give it the handler from [`gateway/handler.ts`](gateway/handler.ts)
+  and the contract from [`gateway/contract.json`](gateway/contract.json).
+- In both files, replace the example agent ids with the agents you want to
+  allow (each agent's id is in its settings).
+- In the app's environment settings, answer `ODOKAI_GATEWAY_KEY` with a
+  long random string.
+- Publish the app and note its path, e.g. `/apps/you/odok-gateway`.
 
 The key's holder can ask your agents, read your workspace files and search
 your knowledge base — exactly what the review card says, and nothing more —
 so keep it to yourself.
 
-**2. The CLI.** [Install Vow](https://github.com/helloodokai/vow), then:
+**2. The CLI (15 seconds).**
 
 ```
+sh install.sh
 export ODOKAI_APP="/apps/you/odok-gateway"
 export ODOKAI_KEY="the same long random string"
-vowc build main.vow -o odok --release
 ./odok status
 ./odok ask "what is on my plate today?"
 ```
 
-`ODOKAI_AGENT` names the agent `odok ask` uses; without it the gateway
-picks the first one.
+`install.sh` builds the CLI, installing [Vow](https://github.com/helloodokai/vow)
+first if you don't have it. To do it by hand: install Vow, then
+`vowc build main.vow -o odok --release`.
+
+`ODOKAI_AGENT` names the agent `odok ask` uses; run `odok agents` to see the
+ones your gateway allows.
 
 ## The trust
 
@@ -72,8 +93,9 @@ picks the first one.
   to that host, and nowhere else, ever.
 - `vow.policy` — a person's cap on the whole program. Every function's
   `uses` must fit inside it, and the built binary sandboxes itself to it.
-- `example` clauses run as tests (`vowc test main.vow`) and the pure
-  helpers are fuzzed against their `ensures` on every build.
+- `example` clauses run as tests (`vowc test main.vow` — 9 of them at
+  present, one for each gateway response shape and failure path) and the
+  pure helpers are fuzzed against their `ensures` on every build.
 
 Change what the program may do, and the change is in a header you can read:
 `vowc review main.vow --base main` shows only the changes in power.
