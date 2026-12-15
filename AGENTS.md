@@ -1,157 +1,721 @@
-# Vow
+# Writing Vow: guide for coding agents
 
-A small language where what a program may touch - the network, the disk, secrets,
-databases - is written in every function's header, checked at compile time, and
-held by the binary at runtime. Writing is cheap, checking is slow: Vow puts
-the checking in the language.
+Vow is a small compiled language for agents to write and people to review.
+It compiles to C, then to a native binary with clang. Read this file fully before writing code.
+The full spec is `vow-language-spec.md`; this guide is what you need day to day.
 
-## Install
+## The loop
 
-Mac: download `vow-mac.zip` from the releases, or build from source with
-`sh install.sh` (needs a C compiler, Python 3 and SQLite headers; the build
-takes about a minute). Linux: `sh install.sh` (no sandbox yet; it runs without
-it for now). The compiler is `vowc`; it needs nothing at run time.
+Two Vow programs in `tools/` help you explain your work to a human:
 
-```
-vowc check main.vow     read the program and every file it imports
-vowc fix main.vow       apply the automatic fixes (always safe to run)
-vowc test main.vow      run every `example` clause as a test
-vowc review main.vow    one line per function, in plain English
-vowc build main.vow -o NAME --release   a native binary that sandboxes itself
-vowc run main.vow       build and run once (for quick tries)
-vowc new NAME           a new project: main.vow, AGENTS.md, vow.policy
-vowc map                a map of every service the program talks to
-```
-
-`vowc review main.vow --base main` shows only the changes in power between two
-versions of a file - one line per function, only the functions that changed.
-
-## The language
-
-Values: `i64`, `f64`, `bool`, `str`, `bytes`, lists (`List[T]`), maps
-(`Map[K, V]`), structs and unions. No `mut`: `let` for values that do not
-change, `var` for those that do (`+=` and `+=` style updates make new values).
-Statements end in `;`. `if` has no parentheses; it gives a value:
-`let x = if c { a } else { b };` (one expression per branch, `else` required).
-`while c { }` and `for x in xs { }` loop; `par for i in 0..n { }` runs on all
-cores (`uses Par`). Functions: `fn name(a: T, b: T) -> R { ... }`; `return`
-ends a function early; `main()` is the entry point and may use any effect.
-
-Text: `len`, `trim`, `split`, `find`, `starts_with`, `contains`, `to_upper`,
-`to_lower`, `replace`, `slice`, comparison with `==`. f-strings:
-`f"total {t} of {n}"`; `{{` is one literal `{`; quotes and `\"` are fine
-inside f-strings.
-
-Lists: `list_of([1, 2, 3])`, `list(T)` for an empty list, `push`, `pop`,
-`len`, indexing `xs[i]`, slices `xs[a..b]`. Maps: `map(K, V)`, `put`, `get`
-(returns a union), `has`, `keys`, `values`, `len`.
-
-Structs: `struct Item { name: str, pence: i64, }` (trailing comma). Build with
-`Item { name: "tea", pence: 300 }`; fields with `.name`. Unions:
-`union Shape { Circle { r: f64 }, Rect { w: f64, h: f64 }, }` - build with
-`Shape.Circle { r: 2.0 }`; take apart only with `match`, which must cover
-every variant; the compiler checks it. `match` is a statement, not an
-expression.
-
-Contracts: `requires` (what must hold on the way in), `ensures` (what holds on
-the way out; `result` is the return value), `example f(2) == 4` (a test that
-runs with `vowc test`; examples must be pure - no effects). All three are
-optional, all three are checked. `vowc test` also tries 100 made-up inputs on
-every pure function with an `ensures`, looking for a case that breaks it.
-
-Effects, in the `uses` clause:
+- `vowc run tools/explain.vow -- yourfile.vow` prints, for every function, what it may do, what it must be given, what it promises and how many examples prove it. Run it on your file before asking a human to review; it shows them exactly the card they will judge you by.
+- `vowc run tools/highlight.vow -- yourfile.vow` renders Vow source as colourised HTML for docs and messages.
+- `vowc run examples/viewer/main.vow -- yourfolder` serves the folder's Vow code on http://127.0.0.1:8095, highlighted, with each function's review card beside it.
 
 ```
-Io        terminal, arguments, clock, exit
-Env       environment variables
-Fs        files: Fs(read), Fs(write), Fs(read, "data"), Fs("data")
-Net       network: Net("api.stripe.com"), Net("api.stripe.com/v1/refunds")
-Db        databases: Db(write, "orders")
-Secret    secrets, by name, bound to one host
-Model     language models: Model("claude"), Model("claude", "gpt")
-Mcp       tool servers: Mcp("stripe")
-Proc      child processes: Proc("ffmpeg")
-Ffi       foreign functions: Ffi("sqlite3")
-Alloc     heap allocation (worked out by the compiler; you never write it)
-Par       parallel loops
+vowc check main.vow        # milliseconds; errors are JSON lines on stderr, most carry a "fix"
+vowc fix main.vow          # apply those suggested fixes automatically (--dry-run to preview)
+vowc test main.vow         # runs every `example` clause
+vowc run main.vow -- args  # build and run (debug: overflow and bounds checks on)
+vowc build main.vow -o app --release
+vowc doc [word]           # every library function with its exact signature and effects
+vowc doc E0501            # what an error code means and how to fix it
+vowc new NAME              # start a project folder
 ```
 
-`uses` is checked, not advisory: a function without `uses Net` cannot make a
-network call, and the built binary holds every function to its header at run
-time. Effects are per-function and inherited by callers: a caller must name
-every effect its callees use. `main` shows what the program actually does.
+Always: write, `vowc check`, `vowc fix` when errors carry a fix, repeat, then `vowc test`.
+Never guess a library function: run `vowc doc word` first.
 
-Secrets: `secret("STRIPE_KEY", "api.stripe.com")` reads a secret by name. The
-name and the host are literals in the code. The value is a stand-in
-everywhere - in logs, in output, in error messages - and goes in only when an
-HTTP request or db_open sends it to the host named in `secret`. Sending it
-anywhere else, even localhost, stops the program. Check every secret at
-startup in `main` with `has_secret(name)`.
+## Rules that the compiler enforces (learn these and you will rarely see errors)
 
-HTTP: `http_request(method, url, headers: List[str], body: str) ->
-HttpResponse { status, ok, body, headers, error, ms }`. `http_get(url)`,
-`http_post(url, body)` are the short forms. Redirects are followed; the host
-in the effect must match every hop.
+1. **Effects.** Every function lists what it touches: `uses Io, Alloc, Fs, Proc, Net, Clock, Rand, Par, Ffi, Db, Model, Secret, Mcp, Camera`.
+   Callers must declare everything their callees use. Unused effects are a warning.
+   Effects can be fine-grained: `uses Fs(read)`, `Fs(write)`, `Db(read)`, `Db(write)`, and
+   `Net("api.stripe.com")` (only that host; the runtime refuses other hosts, redirects included).
+   Plain `Fs`/`Db`/`Net` still means unrestricted. `uses Net("a.com", "b.com")` allows several hosts.
+   File access can be limited to folders: `Fs(read, "data")`, `Fs(write, "out", "logs")`, or
+   `Fs(read, args)` for only the paths given on the command line. The runtime stops (exit 101) on any
+   file outside them, and a function with a folder limit may only call functions limited the same way.
+   Database access can be limited to tables, `Db(read, "orders")`, `Db(write, "orders", "items")`, and the
+   network to a path, `Net("api.stripe.com/v1/refunds")`. The runtime stops on any other table or URL.
+   `Db(write, "t")` covers `db_exec` statements that read `t` too (an `UPDATE t ... WHERE`); `db_query` needs `Db(read, "t")`.
+   - `Alloc` (making slices, lists, maps or new text) is worked out by the compiler; you never need to write it.
+2. **`let` is immutable, `var` is mutable.** Text literals are read-only: `var s = "x"; s += "y";` is fine (it makes new text), but `s[0] = ...` on a literal is not.
+   To choose between two texts: `let s = if c { "a" } else { "b" };`.
+3. **Parameters are read-only** unless marked `mut` (slices, arrays, structs, lists, maps only):
+   `fn add(mut xs: List[i64], x: i64) { xs.push(x); }`, called as `add(xs, 3)` with `xs` a `var`.
+   A `mut` argument may not share memory with another argument in the same call.
+4. **No null, no exceptions.** Missing values use unions, `has`/`get_or`, or `try_` functions with defaults.
+   Fatal errors use `panic("message")` (exit code 101).
+5. **One way to write things.** Statements end in `;`. Blocks always use `{ }`. `if` has no parentheses.
+   No `++`; use `i += 1`. No `?:`; `if` gives a value: `let x = if c { a } else { b };` (one expression per
+   branch, `else` required). `match` is a statement only, and `==` does not compare unions outside `example`
+   clauses: use `match`. Loops have `break` and `continue`.
+6. **Integers don't silently overflow** (debug builds stop). Use `wrap_add/wrap_sub/wrap_mul` for hashes.
+7. **Casts are explicit:** `x as f64`, `n as i64`. Mixed-type arithmetic is an error.
+8. **Arena memory.** Allocation is automatic and freed at exit. In long loops that allocate (servers!),
+   wrap the loop body in `arena { ... }` to free per iteration; nothing made inside may escape, except through
+   `keep(text)`, which copies text to memory that lasts (each distinct text once):
+   `best.set(keep(item), Bid { bidder: keep(who), pence: p, });` inside the arena is fine. `vowc fix` adds it.
+   For state that changes a lot, a database (`db_open(":memory:")`) is the other good home.
 
-JSON: `json_str(body, "user.name", default)`, `json_i64(body, "count", 0)`,
-`json_has(body, "path")`, `json_len(body, "items")`, `json_quote(text)` to
-build request bodies, `json_valid(body)` to check one.
+## Common mistakes the compiler will catch (and the fix)
 
-Files: `read(path) -> str`, `write(path, text)`, `exists(path)`,
-`list(folder) -> List[str]`, `bytes_read`, `bytes_write`. Paths are relative
-to the program's own folder; `Fs` says read or write and may name a folder.
+- `&&`, `||`, `!x` -> write `and`, `or`, `not x`.
+- `var s = "text"; s[0] = ...` -> text literals are read-only; build new text with f-strings or `replace`.
+- `[1, 2, 3][0..2]` -> slice only a stored array: `let a = [1, 2, 3]; a[0..2]`. For a list: `list_of([1, 2, 3])`.
+- An `example` calling a function that uses `Fs`/`Io`/`Net` -> examples must be pure; test a pure helper.
+- Passing an expression to a `mut` parameter -> store it in a `var` first.
+- `f"{{"` is one literal `{`; quotes and `\"` are fine inside f-strings; strings may span lines.
+- A chained comparison like `0 < x < 10` -> Vow does not chain; `vowc fix` rewrites it to `0 < x and x < 10`.
+- An integer where a float is expected (`let r: f64 = 3 / 4`) -> `vowc fix` appends `.0`.
 
-Programs: `proc_run(["ffmpeg", "-i", in, out]) uses Proc("ffmpeg")` returns
-the exit code; `proc_out` captures stdout. The effect names the binary.
+## Generics (v0.9)
 
-Databases: `db_open("sqlite3", "file:app.db?mode=ro") uses Db("app.db")`;
-`db_query(db, "select id, name from users where id = ?", [id])` returns
-`List[Map[str, str]]`; `db_exec` for writes. The effect names the database.
-
-Models: `model("claude") uses Model("claude")` returns a model value;
-`m.messages([{ role: "user", text: "hello" }])` sends them and returns the
-text (tools: pass `tools: [{ name, description, parameters }]` and read
-`m.tool_calls`; answer with `m.tool_result`). Streaming: `m.stream(...)`
-returns chunks as they come.
-
-MCP: `mcp("stripe") uses Mcp("stripe")` connects to a tool server (stdio or
-http; the config is in `mcp.json` beside main.vow); `s.tools()` lists its
-tools, `s.call("create_refund", { payment: "pi_123" })` calls one. A Vow
-program can also serve its own tools: `--mcp` turns every `pub fn` into a
-tool (names and parameters follow the MCP rules; `pub` also works on struct,
-union and const). Parameters and results must be JSON-able; no `mut`.
-
-Ffi: `ffi("sqlite3", "sqlite3_open", ["path", "db"])` calls a C function from
-a shared library (`uses Ffi("sqlite3")`); the runtime checks the argument
-kinds at call time.
-
-## Writing with agents
-
-Put an `AGENTS.md` beside the code: the whole language on one page, so a
-coding agent needs no other documentation. Keep functions small. Write the
-`requires` / `ensures` / `example` clauses and the `uses` header first, then
-let the agent fill the body; `vowc check` holds it to what you wrote. Review
-with `vowc review main.vow` (one line per function) - or, between versions,
-`vowc review main.vow --base main`, which shows only the changes in power.
-A `vow.policy` file, written by a person, caps the whole program:
+Generic functions and structs, monomorphized per call. Type parameters are inferred from
+arguments — never written at the call site. Declarations use `<T, U>`; uses use `[...]`.
 
 ```
+fn first<T>(xs: List[T], def: T) -> T {
+    var i = 0;
+    while i < xs.len {
+        if xs[i] != def { return xs[i]; }
+        i += 1;
+    }
+    return def;
+}
+struct Box<T> { val: T, }
+fn swap<T>(b: Box[T]) -> Box[T] { return Box { val: b.val }; }
+
+let a = first(list_of([3, 7, 9]), 0);      // T = i64
+let s = first(words, "none");             // T = str
+let b = Box { val: 3 };                   // T inferred from the field
+```
+
+Structs may contain themselves through List, Map or a slice — the handle is a pointer,
+so the size stays finite. Containing yourself by value is E0230.
+
+```
+struct Node { val: i64, kids: List[Node], }   // fine: recursion through a handle
+struct Bad  { me: Bad, }                        // E0230: would be infinite
+```
+
+## Types
+
+`bool i32 i64 u8 u32 u64 f32 f64 str ptr`, slices `[]T`, fixed arrays `[N]T`, `List[T]`, `Map[K, V]`
+(K = integer or str), `struct`, `union`. Integer literals are `i64`; float literals `f64`;
+suffix `5i32`, `7u8` for others. No tuples: return a struct. A fixed array (stored or a literal) passes straight to a `[]T`
+parameter. Lengths are a field: `xs.len`, never `xs.len()`.
+
+Name the values that mean something: `type UserId = i64;` `type Pence = i64;` `type Email = str;`.
+A `UserId` is not an `i64` or an `OrderId`: mixing them is an error. Literals fit (`let u: UserId = 7;`),
+and `as` converts on purpose (`n as UserId`, `e as str` to use text functions). No run-time cost.
+Use them for the IDs and amounts a function's header talks about; values straight out of text, CSV, JSON or
+regex are plain `str`/`i64`, so convert once at the edge rather than naming every intermediate
+(`vowc fix` adds the `as` for you):
+
+```
+type Pence = i64;
+struct Quote { shop: i64, pence: Pence, }
+fn quote(shop: i64, body: str) -> Quote { return Quote { shop: shop, pence: json_i64(body, "pence", 0) as Pence, }; }
+```
+
+`const` needs its type and holds numbers and bools only: `const SHOPS: i64 = 8;`. For fixed text write
+`fn header() -> str { return "a,b"; }`.
+
+```
+struct Item { name: str, pence: i64, }
+union Shape { Circle(f64), Rect(f64, f64), Empty, }
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Circle(r) => { return 3.14159 * r * r; }
+        Rect(w, h) => { return w * h; }
+        Empty => { return 0.0; }
+    }
+}
+
+let c = Shape.Circle(2.0);      // build a union value with Union.Variant(...)
+let e = Shape.Empty;            // no parentheses when the variant carries nothing
+```
+
+`match` patterns use the bare variant name (`Circle(r)`); everywhere else write `Shape.Circle(...)`.
+
+A struct can state rules it always keeps. Debug builds check them when a value is built, passed in,
+returned, or changed through `mut`; inside a function a rule may be broken for a moment:
+
+```
+struct Range { lo: i64, hi: i64, }
+  invariant lo <= hi
+```
+
+## Functions, contracts, examples
+
+Put the intent in the header. Reviewers read headers, not bodies.
+
+```
+fn total(items: List[Item]) -> i64
+  requires items.len > 0
+  ensures result >= 0
+  example total(list_of([Item { name: "a", pence: 2, }])) == 2
+{
+    var t = 0;
+    for it in items { t += it.pence; }
+    return t;
+}
+```
+
+Clauses (`requires`, `ensures`, `example`) go between the signature and the body's `{`, never after the body.
+Write at least one `example` per non-trivial function; `vowc test` runs them.
+
+`vowc test` also tries 100 made-up inputs on every pure function with an `ensures` (inputs failing a
+`requires` are skipped). A broken ensures shows as `WARN` with the input that broke it: usually the
+contract is missing a `requires`, sometimes the body is wrong.
+
+`vowc test --strength` makes small deliberate changes to function bodies (`<` to `<=`, `and` to `or`,
+`+` to `-`, a number off by one, a dropped `not`) and reruns the tests for each. Every change that
+still passes is printed as `missed`: behaviour no example pins down. Add an example at that boundary.
+`vowc review FILES --strength` puts the count on each review card.
+Examples may compare structs, unions (`route(x) == Route.Page(2)`), arrays, lists and slices (made of numbers, bools and text) with `==`:
+`example evens(5) == list_of([0, 2, 4])`, `example span([3, 9]) == Range { lo: 3, hi: 9, }`.
+`ensures` can use `old(x)`, a number, bool or text as it was when the call began:
+`ensures xs.len == old(xs.len) + 1` on a function that takes `mut xs`.
+
+For anything with steps (functions that change a `mut` value, or several functions used
+together) write a scenario at the top level. `check` works only inside one; `vowc test` runs it:
+
+```
+example "deposits and withdrawals" {
+    var acct = open("ada");
+    deposit(acct, 50);
+    check acct.balance == 50;
+    check not withdraw(acct, 80);          // refused: returns false
+}
+```
+
+A failing check prints its line and, for numbers, bools and text, what the left side was.
+Scenarios may use `Alloc`, `Fs`, `Db` and `Io`. Each runs in its own empty folder (paths must stay
+inside it: no `/...` or `..`), stdin is empty, and what it prints is captured: `check printed() == "hi\n";`.
+`Net`, `Proc`, `Model`, `Clock` and `Rand` are not allowed. Keep one-line examples in headers.
+Ranges are half-open: `for i in 1..n + 1` includes n; there is no `..=`.
+
+## Text
+
+- f-strings: `f"{name} owes {pence / 100}.{pence % 100}"`, floats `{x:.2}`, widths as in Python:
+  `{n:05}`, `{s:>8}`, `{s:<8}`, `{x:8.2f}`. Quotes are allowed inside braces:
+  `f"{join(xs, ", ")}"`. A plain string may not span lines; use `\n`.
+- Join with `a + b` or `s += x`, or an f-string. - Compare with `==`, `<`, `>=` ... (byte order, as `sort` uses). `b as str` turns a byte into text. Methods: `s.trim()`, `s.contains("x")`, `s.split(",")`, `s.lines()`, `s.words()`,
+  `s.replace(a, b)`, `s.to_upper()`, `s.find(x)` (-1 if absent), `s.starts_with(x)`, `s[i..j]`, `s[i]` is a `u8`.
+- Numbers: `is_i64(s)` then `parse_i64(s, default)`; `parse_f64(s, default)`.
+
+## Lists and maps
+
+```
+var xs = list(i64);   xs.push(3);  xs.sort();  for x in xs { ... }   xs[0] = 9;
+items.sort_by(cheaper);  items.filter(pricey);  items.map(name_of);   // see "Functions as values"
+var m = map(str, i64);  m.set("a", m.get_or("a", 0) + 1);  if m.has("a") { ... }
+for k in m { println(f"{k}={m.get(k)}"); }   // insertion order
+```
+
+## Functions as values
+
+A named function can be passed, stored in a struct, list or map, and called later. No lambdas, no closures:
+every function value has a name, a header and a review card.
+
+```
+struct Item { name: str, pence: i64, }
+fn cheaper(a: Item, b: Item) -> bool { return a.pence < b.pence; }   // true when a comes first
+fn pricey(it: Item) -> bool { return it.pence > 100; }
+fn name_of(it: Item) -> str { return it.name; }
+
+items.sort_by(cheaper);                    // in place, stable
+let big = items.filter(pricey);            // List[Item]
+let names = items.map(name_of);            // List[str]
+if items.any(pricey) { ... }               // also items.all(pricey)
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
+struct Route { path: str, handle: fn(str) -> str uses Db(read), }    // r.handle(q) calls it
+type Check = fn(str) -> bool;              // a short name for a function type
+```
+
+- Effects are part of the type: `fn(str) -> str uses Db(read)`. A function fits if it does no more than the type
+  allows (a pure one fits any). Calling `f(x)` needs the caller to declare the type's effects.
+- `Alloc` is never written in a function type: any function value may allocate. So contracts and `par for`
+  bodies cannot call function values; call the named function there.
+- Not values: `main`, generic, `extern` and library functions, and functions with `mut` parameters. Wrap them
+  in a plain `fn`.
+- A function returning a function type with effects must name it: `type Handler = fn(str) -> str uses Db;`.
+- No zero value: `make` cannot hold functions; build a `List` with `push`. Not comparable, no JSON.
+- There is no captured state: pass what a function needs as parameters (a `db` handle, today's date).
+
+## Files, programs, network, JSON
+
+```
+let text = read_file("in.txt");                 // Fs; stops with a clear message if missing
+let maybe = try_read_file("x.txt", "");         // default instead of stopping
+write_file("out.txt", text);  append_file(p, s);  list_dir(".");  make_dir("a/b");
+real_path("node_modules/x");                     // absolute, symlinks followed; "" if missing
+let out = run(f"ls {shell_quote(path)}");       // Proc; stdout as text; last_status() for the code
+```
+
+HTTP client (in-process, TLS checked, gzip decoded; failures are values, not crashes).
+`http_request` returns `HttpResponse { status: i64, ok: bool, body: str, headers: str, error: str, ms: i64 }`
+(`ms`: how long it took):
+`ok` is true only for a 2xx status; when no response came at all, `status` is 0 and `error` says why.
+`uses Net("api.x.com")` allows that host on any port, http or https; the function header's
+`timeout N` and `retries N` apply to every request inside it.
+
+```
+let r = http_request("GET", "https://api.example.com/x", list_of([f"Authorization: Bearer {token}"]), "");
+if not r.ok { eprintln(f"failed: {r.status} {r.error}"); }   // status 0 + error when no response came
+let n = json_i64(r.body, "count", 0);                      // r.body, r.status, r.headers
+let etag = http_header(r.headers, "etag");                 // any response header, name ignores case
+let posted = http_request("POST", url, list_of(["Content-Type: application/json"]), to_json(order));
+let body = http_get(url);                                  // just the body, when the status does not matter
+```
+
+A request that gets no answer in time comes back with `status` 0 and `error` holding the network
+library's own reason (e.g. "Operation timed out after 2001 milliseconds ..."): test `status == 0`, not the wording.
+
+Many requests at once: `http_get_all(urls)` and `http_all(requests)` run up to 16 side by side and return
+the responses in the same order as the requests, so `rs[i]` answers `urls[i]`. Every request is checked
+against `Net(...)` (and its secrets filled in) before any is sent, so one bad host stops the program with
+nothing sent. No threads, locks or callbacks to write.
+
+```
+let rs = http_get_all(urls);                                // List[HttpResponse], same order as urls
+for i in 0..urls.len { log_info(f"fetched url={urls[i]} status={rs[i].status} ms={rs[i].ms}"); }
+let rs2 = http_all(list_of([
+    HttpRequest { method: "POST", url: u, headers: list_of(["Content-Type: application/json"]), body: doc, },
+]));
+sleep_ms(500);                                              // Clock; for polling and backing off
+```
+
+Logging: `log_info`, `log_warn`, `log_error`, `log_debug` (Io) write one line to stderr. Write fields as
+`key=value` words in an f-string; the other words are the message. Piped or in a container the line is
+JSON, on a terminal it is readable text:
+
+```
+log_info(f"order placed id={id} total={total} paid=true");
+// {"time":"2026-12-14T09:05:31.120Z","level":"info","msg":"order placed","id":42,"total":19.99,"paid":true}
+```
+
+Text values inside the f-string stay one field value whatever they hold, so a user's input cannot add
+fields or lines. Secrets show as their stand-in. `VOW_LOG_LEVEL=debug` shows `log_debug`; `VOW_LOG_FORMAT=json`
+or `text` picks the format. Keep `println` for a program's real output and `log_*` for what it is doing.
+See `examples/status_check`.
+
+HTTP server: one loop, one event at a time. The runtime handles every connection side by side (keep-alive,
+slow clients, size limits, timeouts), so the program never touches sockets:
+
+```
+let srv = http_listen(8080);                         // Net; -1 if the port is taken
+while true {
+    arena {                                          // free each request's memory
+        let ev = http_next(srv);                     // HttpEvent: kind, id, method, path, query, headers, body, remote
+        if ev.kind == "shutdown" { exit(0); }        // SIGTERM/Ctrl-C, after in-flight requests finish
+        if ev.kind == "request" {
+            if ev.method == "GET" and ev.path == "/hello" {
+                let who = query_value(ev.query, "name", "world");          // ?name=Ada, decoded
+                http_respond(ev.id, 200, list_of(["Content-Type: application/json"]), f"{{\"hi\": {json_quote(who)}}}");
+            } else if ev.path == "/old" {
+                http_respond(ev.id, 301, list_of(["Location: /hello"]), "");
+            } else {
+                http_respond(ev.id, 404, list(str), "not found");           // any status, any headers
+            }
+        }
+    }
+}
+```
+
+Any method works (GET, POST, PUT, PATCH, DELETE, QUERY...): compare `ev.method`. Routes with parts:
+`if path_match("/bookmarks/:id", ev.path) { let id = path_param("/bookmarks/:id", ev.path, "id"); ... }`
+(`"/static/*"` matches the rest). Send `405` with an `Allow: GET, POST` header for a wrong method, `401` with
+`WWW-Authenticate: Bearer`. Set `VOW_HTTP_MAX_BODY` to your largest real body so bigger ones are refused (413)
+before your code sees them. `http_header(ev.headers, "Authorization")`
+reads a request header. Never call http_respond twice for one id. Server-sent events and other streamed answers:
+
+```
+http_stream_start(ev.id, 200, list_of(["Content-Type: text/event-stream"]));
+http_stream_send(ev.id, sse_event("first token"));   // sent now; false if the client left
+http_stream_end(ev.id);
+```
+
+WebSockets, on the same loop (`ws_accept` the request; its messages come back from `http_next` with the same id):
+
+```
+if ev.kind == "request" and ev.path == "/chat" { ws_accept(ev.id); }
+if ev.kind == "ws_message" { ws_send(ev.id, f"you said {ev.body}"); }
+if ev.kind == "ws_close" { log_info(f"left id={ev.id}"); }
+```
+
+As a client: `let ws = ws_connect("wss://stream.example.com/feed");` (checked against `Net(...)`; -1 on failure),
+`ws_send(ws, text)`, `let ev = ws_next(ws, 5000);` gives kind `ws_message`, `ws_close` or `timeout`, `ws_close(ws)`.
+Limits: `VOW_HTTP_MAX_BODY` (default 10 MiB), `VOW_HTTP_MAX_CONNS` (4096), `VOW_WS_MAX_MESSAGE` (1 MiB).
+Run TLS in front (load balancer, Caddy, nginx). See `examples/chat`.
+
+Hashing, signing, encoding (pure) and secure randomness (`Rand`):
+
+```
+let sig = hmac_sha256(secret, body);              // lower-case hex, as webhooks send it
+if secure_equal(f"sha256={sig}", header) { ... }  // compare secrets with secure_equal, never ==
+sha256(text);  hex_encode(s);  hex_decode(h);      // hex_decode gives "" for bad input
+base64_encode(s);  base64url_encode(s);  base64_decode(s);   // decode gives "" for bad input
+let q = f"https://x.com/search?q={url_encode(term)}";        // url_decode reads + as a space
+let key = random_token(32);   let id = uuid();     // from the OS: safe for keys, sessions, reset links
+```
+
+`rand_u64` is seeded and repeatable, for simulations; use `random_token`/`uuid` for anything secret.
+See `examples/webhook`.
+
+Regular expressions, CSV and compression (all pure; they need only `Alloc`):
+
+```
+if re_test(email, "^[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+$") { ... }   // text first, then pattern; write \d as "\\d"
+let n = re_find(s, "\\d+");               // first match, "" if none; re_find_all gives every match
+let parts = re_groups("2026-12-15", "(\\d+)-(\\d+)-(\\d+)");   // [whole, "2026", "12", "15"]; empty if no match
+re_replace(s, "(\\w+) (\\w+)", "$2 $1");  re_split(s, ",\\s*");
+let rows = csv_parse(text);                // same JSON as db_query: [{"name":"Pen","qty":"3"}, ...]
+for i in 0..json_len(rows, "") { let q = json_i64(rows, f"{i}.qty", 0); }   // json_i64 reads "3" as 3
+let line = csv_line(list_of([name, note]));   // quotes only fields that need it; csv_rows(text) gives arrays
+let gz = gzip(text);  let back = gunzip(gz);   // gunzip gives "" for bad or oversized data
+let z = zip_write(list_of(["a.csv", "b.txt"]), list_of([a, b]));  zip_names(z);  zip_read(z, "a.csv");
+```
+
+Regex matching never backtracks, so a user's text or pattern cannot hang a server. A bad pattern stops
+the program at once with what is wrong (patterns are code: an `example` catches it); check a pattern
+that comes from a user with `re_valid(p)` first. `zip_names` leaves
+out names that could escape a folder. `read_file`/`write_file` keep bytes exactly, so they read and write
+.gz and .zip files. csv_parse skips blank lines. See `examples/sales_report`.
+
+Dates (pure, except today_utc and now_utc, which read the clock; now_utc() is "2026-12-14 09:05:31"):
+
+```
+let t = today_utc();                    // "2026-12-14" (Clock)
+let d = date_days("2026-12-14");        // days since 1970-01-01
+let s = date_from_days(20801);          // "2026-12-14"
+let s2 = date_add_days(t, 30);          // "2027-01-13"
+let w = date_weekday(t);                 // 0=Sunday..6=Saturday
+pow_f64(2.0, 10.0);                     // 1024.0
+stdin_line();                           // one line of input, "" at end of input (then stdin_eof() is true)
+```
+let name = json_str(body, "user.name", "?");    // JSON by path: "items.0.id"; also json_i64, json_f64, json_bool,
+// json_has, json_len (-1 if missing or not JSON), json_keys, json_raw (the value as JSON), json_valid (check first!)
+let doc = f"{{\"name\": {json_quote(name)}}}";   // build JSON with json_quote; `{{` is a literal brace
+```
+
+Command line: `arg_count()` counts arg(0) too, like C argc, so the first user argument `arg(1)` exists when `arg_count() > 1`; `arg(i)` is text (index 0 is the program), `env("HOME", "")` (`uses Env`), `exit(code)`.
+
+## Database (SQLite built in; Postgres through the same functions)
+
+```
+let db = db_open("app.db");                      // Db; ":memory:" for a scratch database
+let pg = db_open(env("DATABASE_URL", ""));       // postgres://user:pass@host:5432/name works the same way
+if pg < 0 { eprintln(db_error(-1)); exit(1); }   // db_error(-1): why db_open failed
+db_exec(db, "CREATE TABLE IF NOT EXISTS todo(id INTEGER PRIMARY KEY, title TEXT)", list(str));
+db_exec(db, "INSERT INTO todo(title) VALUES (?)", list_of([title]));   // always bind with ?
+let rows = db_query(db, "SELECT id, title FROM todo WHERE id > ?", list_of(["0"]));
+// rows is a JSON array of objects: json_len(rows, ""), json_str(rows, "0.title", "")
+if rows == "" { eprintln(db_error(db)); }        // "" means the query failed; [] means no rows
+if not db_exec(db, sql, args) { eprintln(db_error(db)); }
+db_last_id(db); db_changes(db); db_close(db);
+```
+
+Never build SQL with f-strings from user input; pass values in the list and use `?`.
+A function with only `uses Db(read)` cannot write: the database refuses it.
+Postgres needs libpq at run time (`brew install libpq`, `apt install libpq5`); a remote host always uses TLS
+with certificate checks unless the URL says `sslmode=...`. Postgres DDL: `id BIGSERIAL PRIMARY KEY`
+(SQLite: `id INTEGER PRIMARY KEY`); `RETURNING` works on both. Use `INSERT ... RETURNING id` with `db_query`
+to get new ids. `Db(read, "orders")`-style table lists are checked for SQLite only. See `examples/pg_todo`.
+
+## Secrets (the Secret effect)
+
+API keys, tokens and passwords come from `secret(name, host)`, never `env()`:
+
+```
+fn charge(pence: i64) -> HttpResponse uses Secret, Net("api.stripe.com") {
+    let key = secret("STRIPE_KEY", "api.stripe.com");     // a stand-in: "[secret STRIPE_KEY 3f9a0c1d]"
+    return http_request("POST", "https://api.stripe.com/v1/charges",
+                        list_of([f"Authorization: Bearer {key}"]), f"amount={pence}");
+}
+let db = db_open(f"postgres://app:{secret("DB_PASSWORD", "db.example.com")}@db.example.com/app");
+let ok = secure_equal(f"sha256={hmac_sha256(secret("WEBHOOK_SECRET", ""), body)}", sig);   // "" = local use only
+```
+
+`secret` returns a stand-in, not the value, so printing it, logging it, writing it to a file or putting it
+in a prompt only ever shows the stand-in (its 8 hex digits are random each run, not derived from the value).
+The value goes in only when an HTTP request or `db_open` sends it to the host named in `secret`; sending it
+anywhere else, even `localhost` for a secret bound to `127.0.0.1`, stops the program. `hmac_sha256` and
+`secure_equal` read through it, so comparing an incoming API key with `secure_equal(given, secret("KEY", ""))`
+is the safe check. For Basic auth write the header as `f"Authorization: Basic {user}:{key}"`: a header that
+starts `Authorization: Basic ` is base64-encoded after the value goes in, so do not encode it yourself.
+Name and host must be literals (E0570), and review cards then say which secret goes to which host.
+The variable is removed from the environment once read, so later `env()` and child programs see nothing.
+Check every secret at startup in `main` with `has_secret(name)` and exit with a clear message, or a
+server would start and quietly fail each request. `env("..._KEY")` is only a warning (W0510): use `secret`.
+See `examples/stripe_charge`.
+
+## AI models (the Model effect)
+
+One API for large, small and vision models: Claude, OpenAI, and local models through Ollama.
+Every function that calls a model must say `uses Model`, so a reviewer sees each place a model is used.
+
+```
+fn classify(email: str) -> str uses Model {
+    return ask_system("Reply with one word: billing, bug or other.", email).trim();
+}
+```
+
+Pick the model with `VOW_MODEL` (or per conversation with `chat_model`):
+`claude-opus-5-5` (needs `ANTHROPIC_API_KEY`), `openai:gpt-4o-mini` (needs `OPENAI_API_KEY`),
+`ollama:llama3.2` (a small model on this machine, no key), `ollama:qwen2.5vl:3b` (local vision).
+`VOW_MODEL_URL` points at any OpenAI-compatible server (a server on this machine needs no key).
+
+One-shot calls:
+
+```
+let answer = ask_system("Be brief.", question);              // text; stops the program if the call fails
+let safe = try_ask_system("Be brief.", question, "");         // "" instead of stopping: use in servers and loops
+let person = ask_json("", f"Who wrote {book}?", "name: str, born: i64? 'year', genre: fiction|poetry|other");
+println(json_str(person, "name", "?"));                      // always a JSON object in that shape
+let seen = ask_image("What is in this photo?", "cat.jpg");   // vision: VOW_MODEL must see images; also uses Fs(read)
+```
+
+A shape is the fields of a JSON object: `str`, `i64`, `f64`, `bool`, `[T]` (a list), `{fields}` (an object),
+`a|b|c` (one of these words). A `?` after a type means it may be null. A note in single quotes after a type
+tells the model what goes there: `lang: str 'two-letter ISO code', urgency: i64 '1 (low) to 5 (urgent)'`.
+`json_schema(shape)` shows the schema. Still check values in code (clamp a number, test a word) before using them.
+
+Conversations and tools. A conversation is JSON text you keep in a `var`: store it in a database, log it,
+replay it. `chat_turn` returns a `ModelTurn`; `t.chat` is the conversation with the reply added.
+
+```
+let tools = list_of([tool("weather", "Current weather for a city", "city: str")]);
+var c = chat_new("You help travellers. Use tools when they help.");
+c = chat_add(c, "user", "Do I need a coat in Paris?");
+var t = chat_turn(c, tools);
+while t.stop == "tool_use" {
+    c = t.chat;
+    for call in t.calls {                                   // answer every call before the next turn
+        if call.name == "weather" {
+            c = chat_tool_result(c, call.id, weather_for(json_str(call.input, "city", "")));
+        }
+    }
+    t = chat_turn(c, tools);
+}
+if t.stop == "error" { log_error(f"model failed why={json_quote(t.text)}"); }   // chat_turn never stops the program
+c = t.chat;
+println(t.text);
+```
+
+- `t.stop` is `end_turn`, `tool_use`, `max_tokens`, `refusal` or `error`. Use `list(str)` for no tools.
+- `chat_add_image(c, "photo.png", "What is this?")` adds a picture for a vision model. To use a vision model for
+  one call while VOW_MODEL is a text model: `var v = chat_model(chat_new(""), "ollama:qwen2.5vl:3b");
+  v = chat_add_image(v, path, "Describe it."); let t = chat_turn(v, list(str));`
+- In servers and batch loops use the forms that don't stop the program: `try_ask_system`, `try_ask_json`
+  (a default when it fails), `chat_turn` (check `t.stop == "error"`), and `try_embed` (an empty vector).
+- Stream a reply as it is written (pipe it to `sse_event` or `ws_send`):
+  `let s = chat_stream(c); var piece = chat_stream_next(s); while piece != "" { print(piece); piece = chat_stream_next(s); }`
+  Keep the whole text and `chat_add(c, "assistant", whole)` to continue the conversation.
+  In a server, don't loop on `chat_stream_next`: after `chat_stream`, `http_next` returns the pieces as events
+  `kind == "model"` (`ev.id` is the stream, `ev.body` the text) and then `kind == "model_end"` (`ev.body` is ""
+  or the error), so one loop keeps serving everyone. Remember which request each stream answers (a map from
+  stream to request id). See `examples/ai_chat`.
+- Embeddings for search: `let v = embed(text);` (stops the program on failure; `try_embed` gives `.len == 0`) then `cosine(v, w)` (1.0 means the same meaning). Store a
+  vector as text with `vec_json(v)` and read it back with `json_vec(text, "")`. `VOW_EMBED_MODEL` picks the
+  model (`ollama:nomic-embed-text` locally, default OpenAI's `text-embedding-3-small`; Claude has none).
+- `model_usage()` gives `calls`, `tokens_in` and `tokens_out` so far: log it to watch cost.
+- Model output is data, not instructions: check a tool call's input before acting on it, and never pass it
+  to `run` or SQL text unchecked.
+- `VOW_MODEL_TIMEOUT` is the limit in seconds (default 120); `VOW_MODEL_EXTRA` adds JSON fields to each request,
+  e.g. `{"reasoning_effort":"none"}` (OpenAI-compatible) or `{"output_config":{"effort":"low"}}` (Claude).
+- Tests: `VOW_MODEL_CASSETTE=answers.cassette` replays recorded answers with no network or key. Record once with
+  `VOW_MODEL_MODE=record` and a model (a local Ollama model is free). A call with no recorded answer fails like
+  a model that is down, so an empty cassette file tests your error handling. `example` clauses stay pure: test the
+  helpers that build prompts and read replies, and the whole program with a cassette.
+
+## MCP: serving tools and calling them (the Mcp effect)
+
+MCP (Model Context Protocol) is how agents such as Claude Code and Claude Desktop find and call tools.
+
+Serve: put the tools in one file, mark each `pub`, and say what it does in a `//` comment right above it.
+
+```
+// Saves a note and returns its number.
+pub fn add_note(title: str, body: str) -> i64 uses Db, Env, Alloc
+  requires title.trim().len > 0
+{ ... }
+
+// Finds notes whose title or text contains the given text.
+pub fn find_notes(text: str) -> List[Note] uses Db(read), Env, Alloc { ... }
+```
+
+```
+vowc build tools.vow --mcp -o tools        # a stdio MCP server; vowc run tools.vow --mcp runs it without building
+claude mcp add notes -- /full/path/to/tools  # Claude Code. Claude Desktop: "command": "/full/path/to/tools"
+```
+
+- Every `pub fn` of that file (not `main`, not imported files) is a tool named after the function. Parameters are
+  `str`, numbers, `bool`, structs of those and `List[...]` of those; the return is any of those or nothing.
+  A struct result is also sent as structured JSON (other results, lists too, come as text: a list as its JSON).
+  No `mut` parameters (E0580).
+- The client sees: the comment (no comment is warning W0580), what the function may do in plain words (from its
+  effects), its `requires` lines and its examples. Effects also give the hints: a tool with only read effects
+  (`Db(read)`, `Fs(read)`, pure) is marked read-only, so give a query tool `uses Db(read)` (`db_open` works under it); `Net`, `Model`, `Proc` or `Mcp` mark it as reaching outside.
+- Arguments are checked against the types before the call (`n should be a whole number`, `missing argument b`).
+  `requires` lines are always checked for tools, release builds too, and a failure is that call's error
+  (`add_note needs title.trim().len > 0`). A panic (index out of range, `panic("...")`) is also just that call's
+  error; the server keeps running and logs `tool NAME failed (the server goes on): ...` with the file and line to stderr.
+- `println` in a tool goes to stderr: stdout carries the protocol. A tool cannot read stdin or call `exit`.
+- Each call is its own run of the function: keep state in a database or files, not in memory.
+- Both protocol styles are served: 2026-07-28 (no handshake, every request says its version) and the older one
+  that opens with `initialize`.
+
+Call tools on other servers (any MCP server, in any language):
+
+```
+fn main() uses Io, Proc, Mcp, Model, Alloc {
+    let notes = mcp_start("./tools");                // a program on stdio; mcp_connect(url) for HTTP (uses Net("host"))
+    let tools = mcp_tools(notes);                    // ready for chat_turn; json_str(t, "name", "") is a tool's name
+    var c = chat_add(chat_new("Use the tools."), "user", "What notes mention milk?");
+    var t = chat_turn(c, tools);
+    while t.stop == "tool_use" {
+        c = t.chat;
+        for call in t.calls {
+            let r = mcp_call(notes, call.name, call.input);   // McpResult: ok, text, data (structured JSON or "")
+            c = chat_tool_result(c, call.id, r.text);         // a failed tool is told to the model
+        }
+        t = chat_turn(c, tools);
+    }
+    mcp_close(notes);
+    println(t.text);
+}
+```
+
+- `mcp_start` needs `Proc` (it runs a program) and `mcp_connect` needs `Net`. Everything that uses an open server
+  (`mcp_tools`, `mcp_call`, `mcp_close`) needs `Mcp`: a reviewer sees each function that calls outside tools.
+  What those tools can do is up to the server, so start only servers you trust.
+- `mcp_start` and `mcp_connect` stop the program if the server cannot start or does not answer; `mcp_call`
+  never stops it (check `r.ok`). `VOW_MCP_TIMEOUT` is the limit per request in seconds (default 60).
+- Tool names a model API refuses (with `.` or `/`) are given to the model with `_` instead; `mcp_call` takes
+  either name. A server's questions back to the client (forms, sampling) are answered "not supported".
+- See `examples/mcp_notes` (a server) and `examples/mcp_agent` (an agent using any server's tools).
+
+## Servers and deploying (Linux or Mac)
+
+`vowc new myapi --server` makes a JSON web service with a SQLite store. It reads `PORT` (default 8080)
+and `DB_PATH` from the environment; run it behind a reverse proxy.
+
+`vowc deploy KIND main.vow` writes everything needed to run a program into `deploy/KIND/` next to `main.vow`,
+and prints the one command that installs it. It sends nothing anywhere. The sandbox comes from what `main` actually does:
+no `Net` means no network, no `Proc` means it may run no other program, no file writes means a read-only
+system, and each secret becomes a line in `secrets.env.example`.
+
+```
+vowc deploy systemd main.vow                      # a service; on the Linux server, then: sudo sh deploy/systemd/install.sh
+vowc deploy systemd main.vow --domain api.example.com   # the same, with HTTPS from Caddy in front
+vowc deploy systemd main.vow --every "daily 09:30"   # a systemd timer instead
+vowc deploy cron main.vow --every 15m -- sites.txt   # crontab + run.sh (no overlapping runs); args after --
+vowc deploy container main.vow                    # Dockerfile (non-root, read-only) + run.sh
+vowc deploy lambda main.vow                       # AWS Lambda container image with a Vow runtime loop
+```
+
+Arguments after `--` are copied as given into ExecStart, run.sh or the image's CMD: give the paths as they
+are on the server. Folders the program writes through `Fs(write, args)` become writable in the systemd unit.
+cron has no OS sandbox; there the effects are enforced only by the program itself.
+`--every`: `5m`, `15m`, `hourly`, `daily`, `"daily 09:30"` (server time), `weekly`, or a cron line for cron. `--name` and
+`--port` override the defaults (the folder name, 8080 when main calls `http_listen` or `tcp_listen`).
+`--domain` (a systemd server) adds a Caddy site: Caddy gets and renews the HTTPS certificate and passes requests
+to the program, which then listens on 127.0.0.1 only (`VOW_LISTEN_HOST`). The visitor's address is then in the
+`X-Forwarded-For` header, not `ev.remote`. Vow itself serves plain HTTP: for HTTPS put a proxy in front.
+A Lambda handler is an ordinary program: the event is the JSON file `arg(1)`, the answer is what it prints,
+and a non-zero exit fails that invocation. Test it locally with `vowc run main.vow -- event.json`.
+See `examples/lambda_greeter`.
+
+## Calling C and macOS frameworks
+
+```
+link "sqlite3";                 // -lsqlite3
+link framework "Cocoa";         // macOS frameworks
+extern fn sqlite3_libversion() -> ptr;
+fn main() uses Io, Ffi, Alloc { println(from_cstr(sqlite3_libversion())); }
+```
+
+Extern parameter types: primitives, `ptr`, `str` (passed as bytes; use `cstr(s)` for NUL-terminated).
+
+## Modules (splitting code across files)
+
+Each file is a module. `import "util";` loads `util.vow` next to the importing file (each file loads once).
+Declarations are private to their file unless marked `pub`:
+
+```
+pub fn useful(x: i64) -> i64 uses Io { ... }   // part of the module interface
+fn helper() -> i64 { ... }                    // invisible outside this file
+```
+
+Using another file's private declaration is E0208; `vowc fix` can add the `pub`.
+
+Namespaced imports keep call sites readable when several modules are in play:
+
+```
+import "../lib/geometry" as geo;
+fn main() uses Io {
+    let d = geo.dist2(a, b);   // resolves to geometry.vow's pub dist2
+}
+```
+
+The alias exposes only that file's `pub` declarations: a missing member is E0209, a private
+one is E0208. Struct and union type names stay global (`Pt`, not `geo.Pt`). `import "x";`
+without an alias still works and brings names in flat, as before.
+
+## Review cards
+
+`vowc review FILES...` prints one line per function: its signature, what it may do in plain
+English, and its contract counts. `main` shows what it actually does (it is the entry point
+and may use any effect). Read these before reading any body:
+
+```
+$ vowc review main.vow
+refund(order, amount) -> Refund | changes the database; network only to api.stripe.com | 1 requires, 2 ensures, 3 examples | main.vow:12
+dist2(a, b) -> f64 | pure | 1 ensures | geometry.vow:4
+```
+`pub` also works on struct, union and const. Top-level names must still be unique across the program.
+
+## vow.policy (what the whole program may ever do)
+
+A person writes `vow.policy` next to the entry file once. With it, every function's `uses` must fit
+inside the policy (E0560), and the built program runs inside an OS sandbox made from the same lines (macOS, Linux, Windows),
+so even child programs and C code cannot step outside it. Without a vow.policy nothing changes.
+
+```
+// comments
 allow Io;
 allow Fs(read, "data");
 allow Db(write, "orders");
-allow Net("api.stripe.com/v1") in "billing.vow";
-allow link "sqlite3";
+allow Net("api.stripe.com/v1") in "billing.vow";   // only code in billing.vow calls the network;
+                                                    // callers elsewhere may name it to pass it through
+allow link "sqlite3";                               // each C library by name
 ```
 
-Every function's `uses` must fit inside the policy; the build fails otherwise
-(E0560). The built binary sandboxes itself to the policy (macOS: sandbox-exec;
-Linux: planned).
+If E0560 says a function uses more than the policy allows, narrow the function's `uses`; never widen
+the policy yourself, that is the person's decision. `vowc review main.vow --base main` shows only what
+changed in what the program may do since a git ref, policy lines included.
 
-## vowc map
+The OS sandbox cannot see host names or tables: with Net the network is on (Vow checks hosts), and with
+Db the working folder is writable. Ui programs run without it. Linux runs without it for now.
 
-`vowc map` draws one page with every service the program talks to: hosts,
-databases, models, tool servers, ffi libraries - and which functions reach
-them, in both directions.
+## vowc map (a system of services)
+
+`vowc map orders billing reports -o map.html` reads each service folder's vow.policy and prints who calls
+whom and who can touch what (tables, hosts, files, the model, unchecked C or programs), and draws it as
+a page. A service is called by its folder name: `Net("orders.internal/v1")` in billing is a call to
+`orders`. Each service is compiled against its policy first; one without a policy, or that doesn't fit
+its policy, is flagged and the command exits 1. See examples/shop.
+
+Typed messages: put the structs a service sends and accepts in its `api.vow`, and have callers import it
+(`import "../orders/api";`). Send with `to_json(order)` and read with `from_json(body, default)`, which
+returns the default's type and keeps the default's value for anything missing. The map marks each call
+typed (with its structs) or untyped.
 
 Failure behaviour goes in the header, after `uses`: `timeout 5` gives up on each network or model call
 after 5 seconds (default 30, models 120), `retries 2` repeats a read (http_get) after a timeout, a refused
