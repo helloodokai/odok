@@ -1,0 +1,27 @@
+name: Sync AGENTS.md from the Vow repo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the guide from helloodokai/vow
+        run: curl -fsSL https://raw.githubusercontent.com/helloodokai/vow/main/AGENTS.md -o /tmp/AGENTS.md
+      - name: Copy it over ours if it differs
+        run: |
+          if ! cmp -s /tmp/AGENTS.md AGENTS.md; then
+            cp /tmp/AGENTS.md AGENTS.md
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add AGENTS.md
+            git commit -m "Sync AGENTS.md with helloodokai/vow"
+            git push
+          fi
