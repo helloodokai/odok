@@ -117,7 +117,8 @@ fn parse_agents(r: HttpResponse) -> Answer
 
 // Asks an Odokai agent a question and returns its reply, unchanged.
 pub fn ask(question: str, agent: str) -> Answer
-  uses Env, Net("app.odok.ai"), Secret timeout 120
+  uses Env, Net("app.odok.ai"), Secret
+  timeout 120
   requires question.trim().len > 0
   ensures result.reply.len > 0 or result.error.len > 0
 {

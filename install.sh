@@ -28,17 +28,31 @@ if [ ! -f main.vow ]; then
 fi
 
 # --- 2. the compiler ----------------------------------------------------------
+# odok is written in current Vow. A stale vowc fails to parse it, so the
+# source itself is the probe: if check fails on a fresh clone, the
+# installed compiler is too old — refresh Vow from latest, then build.
 if ! command -v vowc >/dev/null 2>&1; then
 	say "==> installing the Vow compiler first"
+	REFRESH_VOW=1
+elif ! vowc check main.vow >/dev/null 2>&1; then
+	say "==> your Vow compiler is older than odok's source — refreshing it"
+	REFRESH_VOW=1
+else
+	REFRESH_VOW=0
+fi
+if [ "$REFRESH_VOW" = 1 ]; then
 	V="${TMPDIR:-/tmp}/vow"
 	rm -rf "$V"
 	git clone --depth 1 https://github.com/helloodokai/vow.git "$V"
 	sh "$V/install.sh"
-	case ":$PATH:" in
-		*":$HOME/.local/bin:"*) ;;
-		*) export PATH="$HOME/.local/bin:$PATH" ;;
-	esac
+	# the refreshed compiler must win, even if an older vowc is on PATH
+	export PATH="$HOME/.local/bin:$PATH"
 	command -v vowc >/dev/null 2>&1 || { say "vowc installed but not on PATH — open a new terminal and run this again"; exit 1; }
+	if ! vowc check main.vow >/dev/null 2>&1; then
+		say "odok needs a Vow compiler that can parse its source."
+		say "A fresh one is at $HOME/.local/bin/vowc — make sure it comes first on your PATH."
+		exit 1
+	fi
 fi
 
 # --- 3. build and install -----------------------------------------------------
